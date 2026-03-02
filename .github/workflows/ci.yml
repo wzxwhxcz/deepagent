@@ -36,6 +36,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: backend-go/go.mod
+          cache: false
 
       - name: Go test
         run: go test ./...
