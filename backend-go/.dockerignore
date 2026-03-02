@@ -1,0 +1,9 @@
+.git
+.gitignore
+.env
+.env.*
+*.exe
+*.log
+*.out
+*.txt
+data/

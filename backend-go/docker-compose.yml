@@ -1,0 +1,17 @@
+services:
+  deepthink-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: deepthink-api
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    environment:
+      # Defaults that can be overridden by .env
+      PORT: "8080"
+      CONFIG_FILE: /app/data/admin-config.json
+    volumes:
+      - ./data:/app/data
