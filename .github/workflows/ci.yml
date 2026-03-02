@@ -42,3 +42,32 @@ jobs:
 
       - name: Go build
         run: go build ./cmd/server
+
+  backend-docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build backend Docker image
+        run: docker build -t deepthink-api:test ./backend-go
+
+      - name: Run container and health check
+        run: |
+          docker run -d --name deepthink-api-ci -p 18080:8080 -e UPSTREAM_API_KEY=dummy deepthink-api:test
+          for i in {1..20}; do
+            code=$(curl -s -o /tmp/health.out -w "%{http_code}" http://127.0.0.1:18080/healthz || true)
+            if [ "$code" = "200" ]; then
+              echo "health check passed"
+              cat /tmp/health.out
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "health check failed"
+          docker logs deepthink-api-ci || true
+          exit 1
+
+      - name: Cleanup container
+        if: always()
+        run: docker rm -f deepthink-api-ci || true
