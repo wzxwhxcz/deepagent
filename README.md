@@ -198,3 +198,8 @@ curl -N -X POST "http://127.0.0.1:8080/v1/chat/completions" \
     "messages":[{"role":"user","content":"用三点总结这个系统的能力"}]
   }'
 ```
+
+说明：
+- `stream=true` 为 OpenAI 兼容 SSE 流。
+- DeepThink 会先执行分析/专家阶段，再在 synthesis 阶段开始输出 token，因此首 token 会有等待时间。
+- 如需返回完整思考轨迹，请使用非流式请求并设置 `deepthink.include_trace=true`。
