@@ -91,6 +91,26 @@ type responseMessage struct {
 	Content string `json:"content"`
 }
 
+type chatCompletionStreamChunk struct {
+	ID        string          `json:"id"`
+	Object    string          `json:"object"`
+	Created   int64           `json:"created"`
+	Model     string          `json:"model"`
+	Choices   []streamChoice  `json:"choices"`
+	DeepThink *deepThinkTrace `json:"deepthink,omitempty"`
+}
+
+type streamChoice struct {
+	Index        int         `json:"index"`
+	Delta        streamDelta `json:"delta"`
+	FinishReason *string     `json:"finish_reason"`
+}
+
+type streamDelta struct {
+	Role    string `json:"role,omitempty"`
+	Content string `json:"content,omitempty"`
+}
+
 type errorEnvelope struct {
 	Error apiError `json:"error"`
 }
@@ -194,6 +214,7 @@ func main() {
 	defaultModel := strings.TrimSpace(os.Getenv("DEFAULT_MODEL"))
 	configFile := envOrDefault("CONFIG_FILE", "./data/admin-config.json")
 	timeoutSeconds := intEnvOrDefault("HTTP_TIMEOUT_SECONDS", 180)
+	contextKeepMessages := intEnvOrDefault("CONTEXT_KEEP_MESSAGES", 0)
 
 	if apiKey == "" {
 		log.Printf("warning: missing UPSTREAM_API_KEY (or OPENAI_API_KEY), configure it via /admin")
@@ -208,8 +229,9 @@ func main() {
 				APIKey:  apiKey,
 			},
 		},
-		DefaultPublicModel: defaultModel,
-		UpdatedAt:          time.Now().Unix(),
+		DefaultPublicModel:  defaultModel,
+		ContextKeepMessages: contextKeepMessages,
+		UpdatedAt:           time.Now().Unix(),
 	}
 
 	client := &upstreamClient{
@@ -266,10 +288,6 @@ func main() {
 			writeAPIError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("invalid json: %v", err))
 			return
 		}
-		if req.Stream {
-			writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "stream=true is not supported in this deep-think endpoint")
-			return
-		}
 		requestedModel := strings.TrimSpace(req.Model)
 		if requestedModel == "" {
 			requestedModel = client.getDefaultModel()
@@ -298,10 +316,19 @@ func main() {
 			return
 		}
 
+		respID := fmt.Sprintf("chatcmpl-deepthink-%d", time.Now().UnixNano())
+		createdAt := time.Now().Unix()
+		if req.Stream {
+			if err := writeChatCompletionStream(w, respID, createdAt, target.PublicModel, exec, opts.IncludeTrace); err != nil {
+				log.Printf("stream write failed: %v", err)
+			}
+			return
+		}
+
 		resp := chatCompletionResponse{
-			ID:      fmt.Sprintf("chatcmpl-deepthink-%d", time.Now().UnixNano()),
+			ID:      respID,
 			Object:  "chat.completion",
-			Created: time.Now().Unix(),
+			Created: createdAt,
 			Model:   target.PublicModel,
 			Choices: []responseChoice{
 				{
@@ -352,7 +379,7 @@ func runDeepThink(ctx context.Context, client *upstreamClient, req chatCompletio
 		query = "Please analyze the user attachments and answer comprehensively."
 	}
 
-	contextText := buildRecentContext(req.Messages[:latestUserIdx], 6)
+	contextText := buildRecentContext(req.Messages[:latestUserIdx], client.getContextKeepMessages())
 
 	analysis, err := runManagerAnalysis(ctx, client, req.Model, query, contextText, attachments, opts.PlanningLevel)
 	if err != nil {
@@ -834,11 +861,11 @@ func extractMessageText(raw json.RawMessage) string {
 }
 
 func buildRecentContext(messages []chatMessage, keep int) string {
-	if keep <= 0 || len(messages) == 0 {
+	if len(messages) == 0 {
 		return ""
 	}
 	start := 0
-	if len(messages) > keep {
+	if keep > 0 && len(messages) > keep {
 		start = len(messages) - keep
 	}
 
@@ -909,6 +936,131 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	_ = enc.Encode(data)
 }
 
+func writeChatCompletionStream(
+	w http.ResponseWriter,
+	respID string,
+	createdAt int64,
+	model string,
+	exec *deepThinkExecution,
+	includeTrace bool,
+) error {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		return errors.New("streaming is not supported by this server")
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	if err := writeSSEData(w, flusher, chatCompletionStreamChunk{
+		ID:      respID,
+		Object:  "chat.completion.chunk",
+		Created: createdAt,
+		Model:   model,
+		Choices: []streamChoice{
+			{
+				Index:        0,
+				Delta:        streamDelta{Role: "assistant"},
+				FinishReason: nil,
+			},
+		},
+	}); err != nil {
+		return err
+	}
+
+	for _, piece := range splitTextForStream(exec.Final, 120) {
+		if piece == "" {
+			continue
+		}
+		if err := writeSSEData(w, flusher, chatCompletionStreamChunk{
+			ID:      respID,
+			Object:  "chat.completion.chunk",
+			Created: createdAt,
+			Model:   model,
+			Choices: []streamChoice{
+				{
+					Index:        0,
+					Delta:        streamDelta{Content: piece},
+					FinishReason: nil,
+				},
+			},
+		}); err != nil {
+			return err
+		}
+	}
+
+	stop := "stop"
+	finalChunk := chatCompletionStreamChunk{
+		ID:      respID,
+		Object:  "chat.completion.chunk",
+		Created: createdAt,
+		Model:   model,
+		Choices: []streamChoice{
+			{
+				Index:        0,
+				Delta:        streamDelta{},
+				FinishReason: &stop,
+			},
+		},
+	}
+	if includeTrace {
+		finalChunk.DeepThink = &deepThinkTrace{
+			Analysis: exec.Analysis,
+			Experts:  exec.Experts,
+			Reviews:  exec.Reviews,
+		}
+	}
+	if err := writeSSEData(w, flusher, finalChunk); err != nil {
+		return err
+	}
+
+	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
+}
+
+func writeSSEData(w http.ResponseWriter, flusher http.Flusher, payload any) error {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, "data: "); err != nil {
+		return err
+	}
+	if _, err := w.Write(b); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, "\n\n"); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
+}
+
+func splitTextForStream(text string, chunkSize int) []string {
+	if text == "" {
+		return nil
+	}
+	if chunkSize <= 0 {
+		return []string{text}
+	}
+	runes := []rune(text)
+	out := make([]string, 0, (len(runes)+chunkSize-1)/chunkSize)
+	for start := 0; start < len(runes); start += chunkSize {
+		end := start + chunkSize
+		if end > len(runes) {
+			end = len(runes)
+		}
+		out = append(out, string(runes[start:end]))
+	}
+	return out
+}
+
 func writeAPIError(w http.ResponseWriter, status int, errType string, message string) {
 	writeJSON(w, status, errorEnvelope{
 		Error: apiError{
@@ -920,7 +1072,7 @@ func writeAPIError(w http.ResponseWriter, status int, errType string, message st
 
 func setCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "POST,GET,OPTIONS")
+	w.Header().Set("Access-Control-Allow-Methods", "POST,GET,PUT,OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Authorization,Content-Type,X-Admin-Token")
 }
 

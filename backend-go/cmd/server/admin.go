@@ -30,10 +30,11 @@ type modelRoute struct {
 }
 
 type runtimeConfig struct {
-	Upstreams          []upstreamConfig `json:"upstreams"`
-	Routes             []modelRoute     `json:"routes"`
-	DefaultPublicModel string           `json:"default_public_model"`
-	UpdatedAt          int64            `json:"updated_at"`
+	Upstreams           []upstreamConfig `json:"upstreams"`
+	Routes              []modelRoute     `json:"routes"`
+	DefaultPublicModel  string           `json:"default_public_model"`
+	ContextKeepMessages int              `json:"context_keep_messages,omitempty"`
+	UpdatedAt           int64            `json:"updated_at"`
 }
 
 type modelResolution struct {
@@ -75,6 +76,22 @@ func upstreamIDFromContext(ctx context.Context) string {
 }
 
 func registerAdminRoutes(mux *http.ServeMux, client *upstreamClient, adminToken string, configFile string) {
+	mux.HandleFunc("/admin/logout", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			writeAPIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "only GET/POST are supported")
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     "admin_token",
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			MaxAge:   -1,
+			SameSite: http.SameSiteLaxMode,
+		})
+		http.Redirect(w, r, "/admin", http.StatusFound)
+	})
+
 	mux.HandleFunc("/admin", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			writeAPIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "only GET is supported")
@@ -268,11 +285,16 @@ func saveRuntimeConfigToFile(configFile string, cfg runtimeConfig) error {
 }
 
 func normalizeRuntimeConfig(input runtimeConfig) (runtimeConfig, error) {
+	contextKeep := input.ContextKeepMessages
+	if contextKeep < 0 {
+		contextKeep = 0
+	}
 	cfg := runtimeConfig{
-		Upstreams:          make([]upstreamConfig, 0, len(input.Upstreams)),
-		Routes:             make([]modelRoute, 0, len(input.Routes)),
-		DefaultPublicModel: strings.TrimSpace(input.DefaultPublicModel),
-		UpdatedAt:          time.Now().Unix(),
+		Upstreams:           make([]upstreamConfig, 0, len(input.Upstreams)),
+		Routes:              make([]modelRoute, 0, len(input.Routes)),
+		DefaultPublicModel:  strings.TrimSpace(input.DefaultPublicModel),
+		ContextKeepMessages: contextKeep,
+		UpdatedAt:           time.Now().Unix(),
 	}
 
 	if len(input.Upstreams) == 0 {
@@ -342,10 +364,11 @@ func isValidHTTPURL(raw string) bool {
 
 func cloneRuntimeConfig(cfg runtimeConfig) runtimeConfig {
 	out := runtimeConfig{
-		Upstreams:          make([]upstreamConfig, len(cfg.Upstreams)),
-		Routes:             make([]modelRoute, len(cfg.Routes)),
-		DefaultPublicModel: cfg.DefaultPublicModel,
-		UpdatedAt:          cfg.UpdatedAt,
+		Upstreams:           make([]upstreamConfig, len(cfg.Upstreams)),
+		Routes:              make([]modelRoute, len(cfg.Routes)),
+		DefaultPublicModel:  cfg.DefaultPublicModel,
+		ContextKeepMessages: cfg.ContextKeepMessages,
+		UpdatedAt:           cfg.UpdatedAt,
 	}
 	copy(out.Upstreams, cfg.Upstreams)
 	copy(out.Routes, cfg.Routes)
@@ -368,6 +391,15 @@ func (c *upstreamClient) getDefaultModel() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return strings.TrimSpace(c.config.DefaultPublicModel)
+}
+
+func (c *upstreamClient) getContextKeepMessages() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.config.ContextKeepMessages < 0 {
+		return 0
+	}
+	return c.config.ContextKeepMessages
 }
 
 func (c *upstreamClient) resolveModelRoute(requestModel string) (modelResolution, error) {
@@ -938,13 +970,14 @@ const adminPanelHTML = `<!doctype html>
       <div class="inline-actions">
         <button class="ghost small" id="btnLoad">重新加载</button>
         <button class="primary small" id="btnSave">保存配置</button>
+        <button class="ghost small" id="btnLogout">退出登录</button>
       </div>
     </section>
 
     <section class="card">
       <h2 class="section-title">管理鉴权</h2>
-      <p class="section-sub">如果服务设置了 ADMIN_TOKEN，这里填写管理密码。开启后未登录无法进入管理面板。</p>
-      <div class="grid-2" style="margin-top:10px;">
+      <p class="section-sub">如果服务设置了 ADMIN_TOKEN，这里填写管理密码用于当前请求鉴权。注意：这里不会修改服务端密码，服务端密码必须在 .env 的 ADMIN_TOKEN 设置并重启服务。</p>
+      <div class="grid-3" style="margin-top:10px;">
         <div>
           <label>管理密码（ADMIN_TOKEN）</label>
           <input id="adminToken" type="password" placeholder="输入管理密码（可选）" />
@@ -953,6 +986,10 @@ const adminPanelHTML = `<!doctype html>
           <label>默认 Deep 模型（public model）</label>
           <input id="defaultModel" list="defaultModelList" placeholder="例如 deep-gpt4" />
           <datalist id="defaultModelList"></datalist>
+        </div>
+        <div>
+          <label>上下文条数限制</label>
+          <input id="contextKeepMessages" type="number" min="0" step="1" placeholder="留空或 0 表示不限制" />
         </div>
       </div>
     </section>
@@ -1079,6 +1116,7 @@ const adminPanelHTML = `<!doctype html>
       upstreams: [],
       routes: [],
       default_public_model: "",
+      context_keep_messages: 0,
       fetched_models: [],
       fetched_upstream_id: ""
     };
@@ -1109,6 +1147,11 @@ const adminPanelHTML = `<!doctype html>
 
     function syncDefaultModelInput() {
       $("defaultModel").value = state.default_public_model || "";
+    }
+
+    function syncContextKeepInput() {
+      const value = Number(state.context_keep_messages || 0);
+      $("contextKeepMessages").value = value > 0 ? String(value) : "";
     }
 
     function syncDefaultModelOptions() {
@@ -1301,6 +1344,7 @@ const adminPanelHTML = `<!doctype html>
       renderUpstreams();
       renderRoutes();
       syncDefaultModelInput();
+      syncContextKeepInput();
       syncDefaultModelOptions();
       syncFetchedModelOptions();
     }
@@ -1404,8 +1448,24 @@ const adminPanelHTML = `<!doctype html>
       addRoute();
     }
 
+    function parseContextKeepMessages(raw) {
+      const v = String(raw == null ? "" : raw).trim();
+      if (!v) return { ok: true, value: 0 };
+      if (!/^\d+$/.test(v)) {
+        return { ok: false, error: "上下文条数限制必须是大于等于 0 的整数。" };
+      }
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 0) {
+        return { ok: false, error: "上下文条数限制必须是大于等于 0 的整数。" };
+      }
+      return { ok: true, value: n };
+    }
+
     function validateBeforeSave() {
       if (!state.upstreams.length) return "至少需要一个渠道。";
+      if (!Number.isInteger(state.context_keep_messages) || state.context_keep_messages < 0) {
+        return "上下文条数限制必须是大于等于 0 的整数。";
+      }
 
       const upstreamMap = {};
       for (let i = 0; i < state.upstreams.length; i++) {
@@ -1443,19 +1503,27 @@ const adminPanelHTML = `<!doctype html>
       state.upstreams = Array.isArray(cfg.upstreams) ? cfg.upstreams : [];
       state.routes = Array.isArray(cfg.routes) ? cfg.routes : [];
       state.default_public_model = cfg.default_public_model || "";
+      {
+        const n = Number(cfg.context_keep_messages);
+        state.context_keep_messages = Number.isInteger(n) && n >= 0 ? n : 0;
+      }
       renderAll();
       setStatus("配置已加载。", "ok");
     }
 
     async function saveConfig() {
       state.default_public_model = $("defaultModel").value.trim();
+      const parsedKeep = parseContextKeepMessages($("contextKeepMessages").value);
+      if (!parsedKeep.ok) return setStatus(parsedKeep.error, "err");
+      state.context_keep_messages = parsedKeep.value;
       const error = validateBeforeSave();
       if (error) return setStatus("保存前校验失败：\n" + error, "err");
 
       const payload = {
         upstreams: state.upstreams,
         routes: state.routes,
-        default_public_model: state.default_public_model
+        default_public_model: state.default_public_model,
+        context_keep_messages: state.context_keep_messages
       };
 
       setStatus("正在保存配置...", "warn");
@@ -1513,6 +1581,7 @@ const adminPanelHTML = `<!doctype html>
 
     $("btnLoad").addEventListener("click", function () { loadConfig().catch(function (e) { setStatus(String(e), "err"); }); });
     $("btnSave").addEventListener("click", function () { saveConfig().catch(function (e) { setStatus(String(e), "err"); }); });
+    $("btnLogout").addEventListener("click", function () { location.href = "/admin/logout"; });
     $("btnAddUpstream").addEventListener("click", addUpstream);
     $("btnAddRoute").addEventListener("click", addRoute);
     $("btnFetchUpstreamModels").addEventListener("click", function () { fetchUpstreamModels("").catch(function (e) { setStatus(String(e), "err"); }); });
@@ -1522,6 +1591,12 @@ const adminPanelHTML = `<!doctype html>
 
     $("defaultModel").addEventListener("input", function (e) {
       state.default_public_model = e.target.value.trim();
+    });
+    $("contextKeepMessages").addEventListener("input", function (e) {
+      const parsed = parseContextKeepMessages(e.target.value);
+      if (parsed.ok) {
+        state.context_keep_messages = parsed.value;
+      }
     });
 
     loadConfig().catch(function (e) {

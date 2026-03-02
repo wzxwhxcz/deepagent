@@ -26,6 +26,7 @@ The repository now includes a Go backend at `backend-go/` with:
 - `GET /v1/models` (deep model list)
 - internal orchestration: manager analysis -> expert rounds -> synthesis
 - direct final answer return in `choices[0].message.content`
+- supports `stream=true` via SSE (`data: ...` + `data: [DONE]`)
 - built-in admin panel at `/admin` for multi-upstream + model routing config
 
 ### Start Backend
@@ -38,6 +39,7 @@ The repository now includes a Go backend at `backend-go/` with:
    - `SERVER_API_KEY` (optional; enable backend auth)
    - `ADMIN_TOKEN` (optional; protects `/admin/api/*`)
    - `DEFAULT_MODEL` (optional; default deep public model)
+   - `CONTEXT_KEEP_MESSAGES` (optional; `0` means no context limit)
    - `CONFIG_FILE` (optional, default `./data/admin-config.json`)
 3. Run:
    `cd backend-go && go run ./cmd/server`
@@ -55,6 +57,83 @@ The repository now includes a Go backend at `backend-go/` with:
    - `docker compose logs -f deepthink-api`
 
 The container exposes `8080` and persists admin config to `backend-go/data/` via volume mount.
+
+### 服务器部署教程（Docker）
+
+以下以 Ubuntu 22.04/24.04 为例，部署本项目后端到生产服务器。
+
+1. 准备系统依赖
+```bash
+sudo apt update
+sudo apt install -y ca-certificates curl git
+```
+
+2. 安装 Docker 与 Compose
+```bash
+curl -fsSL https://get.docker.com | sh
+sudo usermod -aG docker $USER
+newgrp docker
+docker --version
+docker compose version
+```
+
+3. 拉取代码并进入后端目录
+```bash
+git clone https://github.com/wzxwhxcz/deep.git
+cd deep/backend-go
+```
+
+4. 生成并编辑环境变量
+```bash
+cp .env.example .env
+nano .env
+```
+
+最少建议配置：
+```env
+PORT=8080
+CONFIG_FILE=/app/data/admin-config.json
+ADMIN_TOKEN=请改成强密码
+SERVER_API_KEY=请改成强密码
+UPSTREAM_API_KEY=dummy
+```
+
+5. 启动容器
+```bash
+docker compose up -d --build
+docker compose ps
+docker compose logs -f deepthink-api
+```
+
+6. 验证服务
+```bash
+curl http://127.0.0.1:8080/healthz
+curl -H "Authorization: Bearer 你的SERVER_API_KEY" http://127.0.0.1:8080/v1/models
+```
+
+7. 进入管理面板配置多上游与路由
+- 打开：`http://服务器IP:8080/admin`
+- 配置：
+  - `upstreams`：多个 OpenAI 兼容上游
+  - `routes`：`public_model -> upstream_id + upstream_model`
+
+8. 业务调用示例
+```bash
+curl -X POST "http://服务器IP:8080/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer 你的SERVER_API_KEY" \
+  -d '{
+    "model":"deep-c1",
+    "messages":[{"role":"user","content":"你好，给我一个部署检查清单"}]
+  }'
+```
+
+9. 更新服务
+```bash
+cd ~/deep/backend-go
+git pull
+docker compose up -d --build
+```
 
 ### Configure Multiple Upstreams
 
@@ -77,7 +156,8 @@ Example config payload:
     { "public_model": "deep-gpt4", "upstream_id": "openai", "upstream_model": "gpt-4.1" },
     { "public_model": "deep-fast", "upstream_id": "proxy1", "upstream_model": "gpt-4.1-mini" }
   ],
-  "default_public_model": "deep-gpt4"
+  "default_public_model": "deep-gpt4",
+  "context_keep_messages": 0
 }
 ```
 
@@ -105,4 +185,16 @@ curl -X POST "http://127.0.0.1:8080/v1/chat/completions" \
 
 ```bash
 curl "http://127.0.0.1:8080/v1/models"
+```
+
+### Stream Deep Response (SSE)
+
+```bash
+curl -N -X POST "http://127.0.0.1:8080/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"deep-gpt4",
+    "stream": true,
+    "messages":[{"role":"user","content":"用三点总结这个系统的能力"}]
+  }'
 ```
